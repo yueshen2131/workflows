@@ -1,0 +1,333 @@
+name: Build IP810N kernel (HELPMEEADICE/HG680KD-Mainline)
+
+# workflow_dispatch only: one click in the Actions tab.
+# Produces a 60 MiB boot.img (legacy ARM64 uImage) for the IP810N boot partition.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      IP_DTS: hi3798mv320-ip810n-arm64-all-2g-hdmi-bt-dvfs
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bc bison flex libssl-dev libelf-dev \
+            libncurses-dev dwarves cpio xz-utils patch python3 git curl ca-certificates
+
+      - name: Fetch source, toolchain and hg680-kf build helpers
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p dl fw
+          curl -fsSL --retry 3 --retry-delay 5 -o dl/linux-7.3.6.tar.xz \
+            https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.6.tar.xz
+          echo "8183d475a76a0faffa92d6cd500af421f589dfd0300a0f1060bb875e11d45723  dl/linux-7.3.6.tar.xz" | sha256sum -c -
+          curl -fsSL --retry 3 --retry-delay 5 -o toolchain.tar.xz \
+            https://cdn.kernel.org/pub/tools/crosstool/files/bin/x86_64/14.2.0/x86_64-gcc-14.2.0-nolibc-aarch64-linux.tar.xz
+          tar -xf toolchain.tar.xz
+          test -x gcc-14.2.0-nolibc/aarch64-linux/bin/aarch64-linux-gcc
+
+          # HELPMEEADICE/HG680KD-Mainline at the commit the hg680-kf build was tested with.
+          git clone --filter=blob:none --no-checkout https://github.com/HELPMEEADICE/HG680KD-Mainline.git kd
+          git -C kd sparse-checkout init --cone
+          git -C kd sparse-checkout set src patches scripts
+          if git -C kd rev-parse --verify --quiet '9d3b1e3b^{commit}' >/dev/null; then
+            git -C kd checkout 9d3b1e3b
+          else
+            git -C kd fetch --depth 1 origin 9d3b1e3b
+            git -C kd checkout FETCH_HEAD
+          fi
+
+          # Septrum101/hg680-kf supplies the eMMC-writable + Docker-capable build tooling
+          # (same Hi3798MV320 SoC). The kernel source above is still HELPMEEADICE's.
+          git clone --depth 1 --branch v0.1.0 https://github.com/Septrum101/hg680-kf.git kf
+          test -f kf/tools/mainline/build.sh
+
+          # dummy Bluetooth firmware so the initramfs build needs no vendor blobs
+          head -c 110 /dev/zero > fw/rtl8761btv_vat_fw
+          head -c 110 /dev/zero > fw/rtl8761btv_vat_config
+
+      - name: Write IP810N board DTS, custom uImage packer and build patches
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          cat > "kf/tools/mainline/board/${IP_DTS}.dts" <<'DTS'
+          #include "hi3798mv320-fiberhome-hg680kd-arm64-all-2g-hdmi-bt-dvfs.dts"
+
+          / {
+              model = "Hisense IP810N (ARM64)";
+              compatible = "hisense,ip810n", "fiberhome,hg680kd", "hisilicon,hi3798mv320";
+          };
+
+          /*
+           * IP810N's internal 100M PHY sits at MDIO address 3 (see the ethernet-phy@3
+           * node in the stock IP810N dtbo).  The KD/KF board DTS uses address 1, so
+           * override reg while keeping the phy1 phandle referenced by phy-handle.
+           */
+          &phy1 {
+              reg = <3>;
+          };
+          DTS
+
+          cat > kd/scripts/pack_arm64.py <<'PACKER'
+          """Package an ARM64 Linux Image + DTB into a legacy uImage for IP810N.
+
+          Payload layout (same as HELPMEEADICE/HG680KD-Mainline scripts/pack_arm64.py):
+            +0x00000  AArch64 entry shim (wakes the MV320 internal FEPHY, x0=DTB, x4=Image)
+            +0x01000  DTB
+            +0x20000  ARM64 Image (0x02000000)
+
+          The IP810N U-Boot bootcmd reads only 0x7800 sectors (15 MiB) from the boot
+          partition.  `uImage` is therefore gzip-compressed when the uncompressed
+          payload does not fit that window (IH_COMP_GZIP).  `uImage-full` is always
+          written uncompressed, for the fallback where the bootcmd read count is raised.
+          """
+          import argparse
+          import gzip
+          import struct
+          import zlib
+          from hashlib import sha256
+          from pathlib import Path
+
+          SHIM_ADDR = 0x01FE0000
+          DTB_ADDR = 0x01FE1000
+          IMAGE_ADDR = 0x02000000
+          DTB_OFF = 0x1000
+          IMAGE_OFF = 0x20000
+          MAX_UIMAGE = 0x00F00000  # bootcmd: mmc read ... 0x7800 sectors
+          MAX_PAYLOAD = MAX_UIMAGE - 64
+          IH_OS_LINUX = 5
+          IH_ARCH_ARM64 = 22
+          IH_TYPE_KERNEL = 2
+          IH_COMP_NONE = 0
+          IH_COMP_GZIP = 1
+          TIMESTAMP = 1764547200
+
+          # 120-byte AArch64 shim.  It performs the FEPHY wake-up writes used by the
+          # HG680KD U-Boot (`mw.l f8a220cc 0; mw.l f8a220d0 100010; mw.l f8a22388 1;
+          # mw.l f8a223bc 10; mw.l f984300c 1f`), waits briefly, then enters the Image
+          # with x0 = DTB address, x1=x2=x3=0.
+          SHIM_HEX = (
+              "4414bfd2841984f205008052850000b9041a84f2050280520502a072850000b9"
+              "047184f225008052850000b9847784f205028052850000b98430bfd2840186f2"
+              "e5038052850000b9060088d2c60400f1e1ffff549f3f03d5df3f03d5000082d2"
+              "c03fa0f2e1031faae2031faae3031faa0440a0d280001fd6"
+          )
+
+
+          def make_header(data: bytes, comp: int) -> bytes:
+              header = bytearray(struct.pack(
+                  ">7I4B32s",
+                  0x27051956, 0, TIMESTAMP, len(data), SHIM_ADDR, SHIM_ADDR,
+                  zlib.crc32(data) & 0xFFFFFFFF,
+                  IH_OS_LINUX, IH_ARCH_ARM64, IH_TYPE_KERNEL, comp,
+                  b"Linux IP810N ARM64",
+              ))
+              struct.pack_into(">I", header, 4, zlib.crc32(header) & 0xFFFFFFFF)
+              return bytes(header) + data
+
+
+          def main() -> None:
+              ap = argparse.ArgumentParser(description=__doc__)
+              ap.add_argument("--image", required=True, type=Path)
+              ap.add_argument("--dtb", required=True, type=Path)
+              ap.add_argument("--out", required=True, type=Path)
+              ap.add_argument("--name", default="uImage", choices=("uImage", "boot.img"))
+              args = ap.parse_args()
+
+              image = args.image.read_bytes()
+              dtb = args.dtb.read_bytes()
+              if len(image) < 64 or image[0x38:0x3C] != b"ARM\x64":
+                  raise SystemExit("not an ARM64 Image (missing ARM\\x64 at 0x38)")
+              if len(dtb) < 40 or struct.unpack_from(">II", dtb) != (0xD00DFEED, len(dtb)):
+                  raise SystemExit("invalid DTB magic or totalsize")
+              if len(dtb) > IMAGE_OFF - DTB_OFF:
+                  raise SystemExit("DTB too large for the 0x1f000-byte slot")
+
+              shim = bytes.fromhex(SHIM_HEX)
+              if len(shim) > DTB_OFF:
+                  raise SystemExit("shim too large")
+              payload = bytearray(IMAGE_OFF + len(image))
+              payload[0:len(shim)] = shim
+              payload[DTB_OFF:DTB_OFF + len(dtb)] = dtb
+              payload[IMAGE_OFF:] = image
+              payload = bytes(payload)
+
+              full = make_header(payload, IH_COMP_NONE) if len(payload) <= MAX_PAYLOAD else None
+              gz = gzip.compress(payload, compresslevel=9, mtime=0)
+              compressed = make_header(gz, IH_COMP_GZIP)
+              if not full:
+                  primary = compressed
+                  mode = "gzip"
+              elif len(full) <= MAX_UIMAGE:
+                  primary = full
+                  mode = "none"
+              else:
+                  primary = compressed
+                  mode = "gzip"
+              if len(primary) > MAX_UIMAGE:
+                  raise SystemExit(
+                      f"uImage too large for the 15 MiB U-Boot read window: "
+                      f"primary={len(primary)} limit={MAX_UIMAGE}"
+                  )
+              if full is not None:
+                  full_name = "uImage-full"
+                  full_bytes = full
+              else:
+                  # payload itself is already larger than the 15 MiB window; the full
+                  # variant still needs a header (useful with a raised read count)
+                  full_name = "uImage-full"
+                  full_bytes = make_header(payload, IH_COMP_NONE)
+
+              args.out.mkdir(parents=True, exist_ok=True)
+              dest = args.out / args.name
+              dest.write_bytes(primary)
+              (args.out / "uImage-full").write_bytes(full_bytes)
+              (args.out / "BOOT-SHA256SUMS").write_text(
+                  f"{sha256(primary).hexdigest()}  {dest.name}\n", encoding="ascii"
+              )
+              print(f"pack: image={len(image)} dtb={len(dtb)} payload={len(payload)} "
+                    f"primary={len(primary)} mode={mode} full={len(full_bytes)} "
+                    f"uImage={len(primary)} limit={MAX_UIMAGE}")
+
+
+          if __name__ == "__main__":
+              main()
+          PACKER
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path(".")
+          build = root / "kf/tools/mainline/build.sh"
+          s = build.read_text(encoding="utf-8")
+
+          replacements = [
+              (
+                  'cmdline="loglevel=4 root=/dev/mmcblk0p19 rootwait rw"; '
+                  'parts=$debian_parts; rw=$kf_rw',
+                  'cmdline="loglevel=4 root=/dev/mmcblk0p18 rootwait rw net.ifnames=0"; '
+                  'parts="$stock_parts,-(rootfs)"; rw=$kf_rw',
+              ),
+              (
+                  "kver=-hi3798mv320-fiberhome-hg680kf-arm64-all-2g ;;",
+                  "kver=-ip810n-arm64-2g ;;",
+              ),
+              (
+                  "[[ $parts == \"$debian_parts\" ]] && table='(kfboot)' || table='(userdata)'",
+                  "table='(rootfs)'",
+              ),
+          ]
+          for old, new in replacements:
+              n = s.count(old)
+              if n != 1:
+                  raise SystemExit(f"build.sh: expected 1 occurrence, found {n}: {old[:70]}")
+              s = s.replace(old, new, 1)
+          build.write_text(s, encoding="utf-8")
+
+          cfg = root / "kf/tools/mainline/board/kernel-kf-distro.config"
+          c = cfg.read_text(encoding="utf-8")
+          marker = "# --- native display with HDMI sound, codecs, infrared receiver"
+          i = c.find(marker)
+          if i < 0:
+              raise SystemExit("kernel-kf-distro.config: display marker not found")
+          c = c[:i] + """# --- IP810N headless NAS: no native display / media / IR stack ---
+          # CONFIG_DRM_HI3798MV320_VDP is not set
+          # CONFIG_SND_HI3798MV320_AIAO is not set
+          # CONFIG_MEDIA_SUPPORT is not set
+          # CONFIG_RC_CORE is not set
+          # CONFIG_HDMI is not set
+          # CONFIG_CEC_CORE is not set
+          """
+          for opt in (
+              "CONFIG_VETH=y",
+              "CONFIG_BRIDGE=y",
+              "CONFIG_BRIDGE_NETFILTER=y",
+              "CONFIG_NF_TABLES=y",
+              "CONFIG_OVERLAY_FS=y",
+              "CONFIG_MEMCG=y",
+              "CONFIG_IP_NF_IPTABLES_LEGACY=y",
+              "CONFIG_SECCOMP_FILTER=y",
+          ):
+              if opt not in c:
+                  raise SystemExit(f"kernel-kf-distro.config: missing {opt}")
+          cfg.write_text(c, encoding="utf-8")
+          print("build.sh and kernel-kf-distro.config patched")
+          PY
+
+      - name: Compile kernel and pack uImage
+        env:
+          ML_REPO: ${{ github.workspace }}/kd
+          ML_DL: ${{ github.workspace }}/dl
+          ML_FW: ${{ github.workspace }}/fw
+          ML_TOOLS: ${{ github.workspace }}/kf/tools/mainline
+          ML_OUT: ${{ github.workspace }}/out
+          ML_WORK: ${{ github.workspace }}/work
+          VARIANT: final
+          KF_DTS: ${{ env.IP_DTS }}
+          LINUX_VER: 7.3.6
+          CROSS_COMPILE: ${{ github.workspace }}/gcc-14.2.0-nolibc/aarch64-linux/bin/aarch64-linux-
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kf"
+          bash tools/mainline/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Check config, create 60 MiB boot.img and checksums
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          REL="out/${IP_DTS}-final"
+          test -f "$REL/uImage"
+          for k in VETH BRIDGE BRIDGE_NETFILTER NF_TABLES IP_NF_IPTABLES IP_NF_IPTABLES_LEGACY OVERLAY_FS MEMCG CGROUPS NET_NS USER_NS SECCOMP_FILTER; do
+            grep -q "^CONFIG_${k}=y" "$REL/kernel.config" || { echo "missing CONFIG_${k} in kernel.config"; exit 1; }
+          done
+          grep -q 'root=/dev/mmcblk0p18' "$REL/kernel.config"
+          grep -q 'sdhci_hi3798mv320.kf_emmc_rw=1' "$REL/kernel.config"
+          python3 - "$REL" <<'PY'
+          import sys
+          from pathlib import Path
+          rel = Path(sys.argv[1])
+          for src, dst in (("uImage", "boot.img"), ("uImage-full", "boot-full.img")):
+              u = (rel / src).read_bytes()
+              if src == "uImage" and len(u) > 0xF00000:
+                  raise SystemExit(f"uImage {len(u)} bytes exceeds the 15 MiB U-Boot read window")
+              if len(u) > 0x3C00000:
+                  raise SystemExit(f"{src} {len(u)} bytes exceeds the 60 MiB boot partition")
+              boot = u + b"\x00" * (0x3C00000 - len(u))
+              (rel / dst).write_bytes(boot)
+              print(f"{src}={len(u)} bytes; {dst}={len(boot)} bytes (60 MiB, zero-padded)")
+          PY
+          sha256sum "$REL/uImage" "$REL/uImage-full" "$REL/boot.img" "$REL/boot-full.img" "$REL"/*.dtb > "$REL/IP810N-SHA256SUMS"
+          ls -lh "$REL/uImage" "$REL/uImage-full" "$REL/boot.img" "$REL/boot-full.img" "$REL"/*.dtb
+
+      - name: Upload boot.img artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ip810n-boot-img
+          path: |
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/boot.img
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/boot-full.img
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/uImage
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/uImage-full
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/Image
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/*.dtb
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/kernel.config
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/IP810N-SHA256SUMS
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/kernel-build.log
+            ${{ github.workspace }}/build.log
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ip810n-build-log
+          path: |
+            ${{ github.workspace }}/build.log
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/kernel-build.log
+          if-no-files-found: ignore
