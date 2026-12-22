@@ -1,0 +1,632 @@
+name: IP810N - Ethernet + media, HDMI off (HG680KD-Mainline)
+
+# workflow_dispatch only: one click in the Actions tab.
+# Produces a 60 MiB boot.img (legacy ARM64 uImage) for the IP810N boot partition.
+
+"on":
+  workflow_dispatch:
+    inputs:
+      diagnostic:
+        description: "Disable panic-on-oops auto-reboot so an Oops stays in the TTL/serial and persistent journal"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      IP_DTS: hi3798mv320-ip810n-arm64-all-2g-hdmi-bt-dvfs
+      KD_REV: 9d3b1e3bcff6a9b5b5c1d4fc96f8bd66a59fbafb
+      KF_REV: af02bf3e03154fa3d40f688ea9cb079ef3b62c4a
+      IP810N_DIAGNOSTIC_REBOOT: ${{ inputs.diagnostic }}
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bc bison flex libssl-dev libelf-dev \
+            libncurses-dev dwarves cpio xz-utils patch python3 git curl ca-certificates device-tree-compiler
+
+      - name: Fetch source, toolchain and hg680-kf build helpers
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p dl fw
+          curl -fsSL --retry 3 --retry-delay 5 -o dl/linux-7.3.6.tar.xz \
+            https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.6.tar.xz
+          echo "8183d475a76a0faffa92d6cd500af421f589dfd0300a0f1060bb875e11d45723  dl/linux-7.3.6.tar.xz" | sha256sum -c -
+          curl -fsSL --retry 3 --retry-delay 5 -o toolchain.tar.xz \
+            https://cdn.kernel.org/pub/tools/crosstool/files/bin/x86_64/14.2.0/x86_64-gcc-14.2.0-nolibc-aarch64-linux.tar.xz
+          tar -xf toolchain.tar.xz
+          test -x gcc-14.2.0-nolibc/aarch64-linux/bin/aarch64-linux-gcc
+
+          # HELPMEEADICE/HG680KD-Mainline at the commit the hg680-kf build was tested with.
+          git clone --filter=blob:none --no-checkout https://github.com/HELPMEEADICE/HG680KD-Mainline.git kd
+          git -C kd sparse-checkout init --cone
+          git -C kd sparse-checkout set src patches scripts
+          git -C kd fetch --depth 1 origin "$KD_REV"
+          git -C kd checkout --detach "$KD_REV"
+          test "$(git -C kd rev-parse HEAD)" = "$KD_REV"
+
+          # Septrum101/hg680-kf supplies the eMMC-writable + Docker-capable build tooling
+          # (same Hi3798MV320 SoC). The kernel source above is still HELPMEEADICE's.
+          git clone --depth 1 --branch v0.1.0 https://github.com/Septrum101/hg680-kf.git kf
+          test "$(git -C kf rev-parse HEAD)" = "$KF_REV"
+          test -f kf/tools/mainline/build.sh
+
+          # dummy Bluetooth firmware so the initramfs build needs no vendor blobs
+          head -c 110 /dev/zero > fw/rtl8761btv_vat_fw
+          head -c 110 /dev/zero > fw/rtl8761btv_vat_config
+
+      - name: Write IP810N board DTS, custom uImage packer and build patches
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          cat > "kf/tools/mainline/board/${IP_DTS}.dts" <<'DTS'
+          #include "hi3798mv320-fiberhome-hg680kd-arm64-all-2g-hdmi-bt-dvfs.dts"
+
+          / {
+              model = "Hisense IP810N (ARM64)";
+              compatible = "hisense,ip810n", "fiberhome,hg680kd", "hisilicon,hi3798mv320";
+          };
+
+          /* This board's known-working Debian DT: MII, internal PHY 3, trim word. */
+          &{/soc/ethernet@f9840000} {
+              compatible = "hisense,ip810n-gmac", "hisilicon,hi3798mv320-gmac";
+              hisilicon,crg = <&crg>;
+              hisilicon,peri = <&peri>;
+              internal-phy;
+              hisilicon,chiptrim0 = <0x21fb9420>;
+              phy-mode = "mii";
+              phy-handle = <&ip810n_phy>;
+              /delete-node/ ethernet-phy@1;
+              ip810n_phy: ethernet-phy@3 { reg = <3>; };
+          };
+
+          /* Match the IP810N stock dtbo memory layout instead of the HG680KD one. */
+          &{/reserved-memory} {
+              /delete-node/ uboot-resmem-low@17ff8000;
+              /delete-node/ uboot-resmem-high@7f67f000;
+              /delete-node/ uboot-resmem-tail@7feaa000;
+              /delete-node/ framebuffer@7f6c1000;
+
+              vdp@7f000000 {
+                  reg = <0x0 0x7f000000 0x0 0x01000000>;
+                  no-map;
+              };
+          };
+
+          /* Headless NAS: remove the firmware framebuffer and all media/graphics nodes. */
+          &{/chosen} {
+              /delete-node/ framebuffer@7f6c1000;
+          };
+          &gpu { status = "disabled"; };
+          &vdp { status = "disabled"; };
+          &jpgd { status = "disabled"; };
+          &venc { status = "disabled"; };
+          &{/soc/ir@f8001000} { status = "disabled"; };
+          DTS
+
+          cat > kd/scripts/pack_arm64.py <<'PACKER'
+          """Package an ARM64 Linux Image + DTB into a legacy uImage for IP810N.
+
+          Payload layout (same as HELPMEEADICE/HG680KD-Mainline scripts/pack_arm64.py):
+            +0x00000  AArch64 entry shim (x0=DTB, x4=Image)
+            +0x01000  DTB
+            +0x20000  ARM64 Image (0x02000000)
+
+          The IP810N U-Boot bootcmd reads only 0x7800 sectors (15 MiB) from the boot
+          partition.  `uImage` is therefore gzip-compressed when the uncompressed
+          payload does not fit that window (IH_COMP_GZIP).  `uImage-full` is always
+          written uncompressed, for the fallback where the bootcmd read count is raised.
+          """
+          import argparse
+          import gzip
+          import struct
+          import zlib
+          from hashlib import sha256
+          from pathlib import Path
+
+          SHIM_ADDR = 0x01FE0000
+          DTB_ADDR = 0x01FE1000
+          IMAGE_ADDR = 0x02000000
+          DTB_OFF = 0x1000
+          IMAGE_OFF = 0x20000
+          MAX_UIMAGE = 0x00F00000  # bootcmd: mmc read ... 0x7800 sectors
+          MAX_PAYLOAD = MAX_UIMAGE - 64
+          IH_OS_LINUX = 5
+          IH_ARCH_ARM64 = 22
+          IH_TYPE_KERNEL = 2
+          IH_COMP_NONE = 0
+          IH_COMP_GZIP = 1
+          TIMESTAMP = 1764547200
+
+          # Same entry ABI and load addresses. Do not overwrite CRG words with the
+          # HG680KD PHY@1 setup before Linux; IP810N PHY@3 is sequenced by its driver.
+          SHIM_HEX = (
+              "9f3f03d5df3f03d5000082d2"
+              "c03fa0f2e1031faae2031faae3031faa0440a0d280001fd6"
+          )
+
+
+          def make_header(data: bytes, comp: int) -> bytes:
+              header = bytearray(struct.pack(
+                  ">7I4B32s",
+                  0x27051956, 0, TIMESTAMP, len(data), SHIM_ADDR, SHIM_ADDR,
+                  zlib.crc32(data) & 0xFFFFFFFF,
+                  IH_OS_LINUX, IH_ARCH_ARM64, IH_TYPE_KERNEL, comp,
+                  b"Linux IP810N ARM64",
+              ))
+              struct.pack_into(">I", header, 4, zlib.crc32(header) & 0xFFFFFFFF)
+              return bytes(header) + data
+
+
+          def main() -> None:
+              ap = argparse.ArgumentParser(description=__doc__)
+              ap.add_argument("--image", required=True, type=Path)
+              ap.add_argument("--dtb", required=True, type=Path)
+              ap.add_argument("--out", required=True, type=Path)
+              ap.add_argument("--name", default="uImage", choices=("uImage", "boot.img"))
+              args = ap.parse_args()
+
+              image = args.image.read_bytes()
+              dtb = args.dtb.read_bytes()
+              if len(image) < 64 or image[0x38:0x3C] != b"ARM\x64":
+                  raise SystemExit("not an ARM64 Image (missing ARM\\x64 at 0x38)")
+              if len(dtb) < 40 or struct.unpack_from(">II", dtb) != (0xD00DFEED, len(dtb)):
+                  raise SystemExit("invalid DTB magic or totalsize")
+              if len(dtb) > IMAGE_OFF - DTB_OFF:
+                  raise SystemExit("DTB too large for the 0x1f000-byte slot")
+
+              shim = bytes.fromhex(SHIM_HEX)
+              if len(shim) > DTB_OFF:
+                  raise SystemExit("shim too large")
+              payload = bytearray(IMAGE_OFF + len(image))
+              payload[0:len(shim)] = shim
+              payload[DTB_OFF:DTB_OFF + len(dtb)] = dtb
+              payload[IMAGE_OFF:] = image
+              payload = bytes(payload)
+
+              full = make_header(payload, IH_COMP_NONE) if len(payload) <= MAX_PAYLOAD else None
+              gz = gzip.compress(payload, compresslevel=9, mtime=0)
+              compressed = make_header(gz, IH_COMP_GZIP)
+              if not full:
+                  primary = compressed
+                  mode = "gzip"
+              elif len(full) <= MAX_UIMAGE:
+                  primary = full
+                  mode = "none"
+              else:
+                  primary = compressed
+                  mode = "gzip"
+              if len(primary) > MAX_UIMAGE:
+                  raise SystemExit(
+                      f"uImage too large for the 15 MiB U-Boot read window: "
+                      f"primary={len(primary)} limit={MAX_UIMAGE}"
+                  )
+              if full is not None:
+                  full_name = "uImage-full"
+                  full_bytes = full
+              else:
+                  # payload itself is already larger than the 15 MiB window; the full
+                  # variant still needs a header (useful with a raised read count)
+                  full_name = "uImage-full"
+                  full_bytes = make_header(payload, IH_COMP_NONE)
+
+              args.out.mkdir(parents=True, exist_ok=True)
+              dest = args.out / args.name
+              dest.write_bytes(primary)
+              (args.out / "uImage-full").write_bytes(full_bytes)
+              (args.out / "BOOT-SHA256SUMS").write_text(
+                  f"{sha256(primary).hexdigest()}  {dest.name}\n", encoding="ascii"
+              )
+              print(f"pack: image={len(image)} dtb={len(dtb)} payload={len(payload)} "
+                    f"primary={len(primary)} mode={mode} full={len(full_bytes)} "
+                    f"uImage={len(primary)} limit={MAX_UIMAGE}")
+
+
+          if __name__ == "__main__":
+              main()
+          PACKER
+
+          cat > kf/tools/mainline/ip810n-fephy.inc <<'FEPHY'
+          /* IP810N only. Offsets, masks, ordering and trim are from the working
+           * IP810N Debian boot/DT backup. Never use the KD PHY@1 full-word writes. */
+          static int ip810n_fephy_power(struct device *dev)
+          {
+              enum { CRG, PERI };
+              static const struct {
+                  u8 bank;
+                  u16 reg;
+                  u32 mask, value;
+                  u16 delay_us;
+              } steps[] = {
+                  { CRG, 0x3bc, 0x11,     0x11,     50 },
+                  { CRG, 0x3bc, 0x11,     0x10,     50 },
+                  { CRG, 0x0d0, 0x100011, 0x100011, 50 },
+                  { CRG, 0x0d0, 0x100011, 0x100010, 50 },
+                  { CRG, 0x388, BIT(0),   0,         0 },
+                  { PERI,0x844, 0xff,     0x58,      0 },
+                  { CRG, 0x388, 0x11,     0x11,  10000 },
+                  { PERI,0x118, 0x3f,     0x23,  10000 }, /* latch internal address 3 */
+                  { CRG, 0x388, BIT(4),   0,         0 },
+                  { CRG, 0x0cc, BIT(5),   BIT(5),25000 },
+              };
+              struct regmap *maps[2];
+              struct device_node *phy;
+              unsigned int i;
+              u32 addr;
+              int ret;
+
+              phy = of_parse_phandle(dev->of_node, "phy-handle", 0);
+              if (!phy)
+                  return -EINVAL;
+              ret = of_property_read_u32(phy, "reg", &addr);
+              of_node_put(phy);
+              if (ret || addr != 3 || !of_property_read_bool(dev->of_node, "internal-phy"))
+                  return dev_err_probe(dev, -EINVAL, "IP810N: expected internal PHY@3\n");
+
+              maps[CRG] = syscon_regmap_lookup_by_phandle(dev->of_node, "hisilicon,crg");
+              if (IS_ERR(maps[CRG]))
+                  return dev_err_probe(dev, PTR_ERR(maps[CRG]), "IP810N FEPHY: no CRG\n");
+              maps[PERI] = syscon_regmap_lookup_by_phandle(dev->of_node, "hisilicon,peri");
+              if (IS_ERR(maps[PERI]))
+                  return dev_err_probe(dev, PTR_ERR(maps[PERI]), "IP810N FEPHY: no PERI\n");
+              for (i = 0; i < ARRAY_SIZE(steps); i++) {
+                  ret = regmap_write_bits(maps[steps[i].bank], steps[i].reg,
+                                          steps[i].mask, steps[i].value);
+                  if (ret)
+                      return dev_err_probe(dev, ret, "IP810N FEPHY: power step %u\n", i);
+                  if (steps[i].delay_us)
+                      usleep_range(steps[i].delay_us, steps[i].delay_us +
+                                   (steps[i].delay_us == 50 ? 10 : 500));
+              }
+              return 0;
+          }
+
+          /* Bus callbacks are already installed; phylib has NOT registered/scanned
+           * the bus yet. Only this probe can issue transfers at this point. */
+          static int ip810n_fephy_ext_read(struct mii_bus *bus, u16 reg)
+          {
+              int ret = bus->write(bus, 3, 0x1e, reg);
+
+              return ret < 0 ? ret : bus->read(bus, 3, 0x1d);
+          }
+
+          static int ip810n_fephy_ext_write(struct mii_bus *bus, u16 reg, u16 val)
+          {
+              int ret = bus->write(bus, 3, 0x1e, reg);
+
+              return ret < 0 ? ret : bus->write(bus, 3, 0x1d, val);
+          }
+
+          static int ip810n_fephy_read_id(struct mii_bus *bus, u32 *id)
+          {
+              u32 previous = 0;
+              unsigned int i;
+              int hi, lo;
+
+              for (i = 0; i < 12; i++) {
+                  hi = bus->read(bus, 3, MII_PHYSID1);
+                  if (hi < 0)
+                      return hi;
+                  lo = bus->read(bus, 3, MII_PHYSID2);
+                  if (lo < 0)
+                      return lo;
+                  *id = ((u32)hi << 16) | (u16)lo;
+                  if (*id == 0 || *id == 0xffffffff)
+                      return -ENODEV;
+                  if (*id == previous)
+                      return 0;
+                  previous = *id;
+                  usleep_range(5000, 8000);
+              }
+              return -EAGAIN;
+          }
+
+          static int ip810n_fephy_identify_trim(struct mii_bus *bus)
+          {
+              static const struct { u16 reg, mask; u8 shift, fallback; } fields[] = {
+                  { 0x3050, 0x1f, 11, 0x0e }, { 0x3051, 0x07, 8, 3 },
+                  { 0x3052, 0x3f, 0, 0x16 },
+              };
+              struct device *dev = bus->parent;
+              const struct property *trim_prop;
+              u32 trim = 0x21fb9420, id = 0;
+              unsigned int i;
+              int val, ret;
+
+              /* This is deliberately before mdiobus_register(): bus->read/write are
+               * installed, while the mdio_lock is not initialized until registration. */
+              usleep_range(5000, 8000);
+              trim_prop = of_find_property(dev->of_node, "hisilicon,chiptrim0", NULL);
+              if (trim_prop) {
+                  ret = of_property_read_u32(dev->of_node, "hisilicon,chiptrim0", &trim);
+                  if (ret)
+                      return ret;
+              }
+              for (i = 0; i < ARRAY_SIZE(fields); i++) {
+                  u16 bits = trim ? (trim >> fields[i].shift) & fields[i].mask :
+                                    fields[i].fallback;
+
+                  val = ip810n_fephy_ext_read(bus, fields[i].reg);
+                  if (val < 0)
+                      return val;
+                  ret = ip810n_fephy_ext_write(bus, fields[i].reg,
+                                               (val & ~fields[i].mask) | bits);
+                  if (ret < 0)
+                      return ret;
+              }
+              val = ip810n_fephy_ext_read(bus, 0x3053);
+              if (val < 0 || (val & BIT(1)))
+                  ret = val < 0 ? val : 0;
+              else {
+                  ret = ip810n_fephy_ext_write(bus, 0x3053, val | BIT(0));
+                  if (ret < 0)
+                      return ret;
+                  for (i = 0; i < 3000; i++) {
+                      usleep_range(100, 150);
+                      val = ip810n_fephy_ext_read(bus, 0x3053);
+                      if (val < 0)
+                          return val;
+                      if (val & BIT(1))
+                          break;
+                  }
+                  if (i == 3000)
+                      return -ETIMEDOUT;
+                  msleep(250);
+                  ret = 0;
+              }
+              if (ret < 0)
+                  return ret;
+              ret = ip810n_fephy_read_id(bus, &id);
+              if (ret)
+                  return dev_err_probe(dev, ret,
+                                       "IP810N FEPHY@3: invalid MDIO ID after trim\n");
+              if ((id & 0xfffffff0) != 0x20669900)
+                  dev_warn(dev, "IP810N FEPHY@3: unexpected MDIO ID %#010x; skipping family fixup\n", id);
+              else
+                  dev_info(dev, "IP810N FEPHY@3: MDIO ID %#010x\n", id);
+              return 0;
+          }
+          FEPHY
+
+          cat > kf/tools/mainline/ip810n-apply.py <<'ETHHOOK'
+          """Apply only to the post-KD, post-KF Ethernet driver on this runner."""
+          from pathlib import Path
+          import sys
+          src = Path(sys.argv[1]) / "drivers/net/ethernet/hisilicon/hix5hd2_gmac.c"
+          s = src.read_text()
+          def once(old, new):
+              global s
+              if s.count(old) != 1:
+                  raise SystemExit(f"unexpected Ethernet source anchor: {old!r}")
+              s = s.replace(old, new, 1)
+          if "hix5hd2_rx_lost" not in s or "HW_CAP_BOOT_CLOCKS" not in s:
+              raise SystemExit("missing base KD/KF Ethernet patches")
+          once("#include <linux/circ_buf.h>", "#include <linux/circ_buf.h>\n"
+               "#include <linux/delay.h>\n#include <linux/jiffies.h>\n"
+               "#include <linux/mii.h>\n#include <linux/mfd/syscon.h>\n#include <linux/regmap.h>")
+          anchor = "static int hix5hd2_dev_probe(struct platform_device *pdev)"
+          once(anchor, Path(__file__).with_name("ip810n-fephy.inc").read_text() + "\n" + anchor)
+          once("struct device_node *node = dev->of_node;\n\tstruct net_device *ndev;",
+               'struct device_node *node = dev->of_node;\n'
+               '\tbool ip810n = of_device_is_compatible(node, "hisense,ip810n-gmac");\n'
+               '\tstruct net_device *ndev;')
+          anchor = "\thix5hd2_mac_core_reset(priv);\n\n\tpriv->mac_ifc_rst"
+          once(anchor, "\tif (!ip810n)\n\t\thix5hd2_mac_core_reset(priv);\n\n\tpriv->mac_ifc_rst")
+          anchor = "\t\thix5hd2_phy_reset(priv);\n\t}\n\n\tbus = mdiobus_alloc();"
+          once(anchor, "\t\thix5hd2_phy_reset(priv);\n\t}\n\n"
+               "\tif (ip810n) {\n\t\tret = ip810n_fephy_power(dev);\n"
+               "\t\tif (ret)\n\t\t\tgoto out_disable_clk;\n\t}\n\n\tbus = mdiobus_alloc();")
+          anchor = "\tret = of_mdiobus_register(bus, node);"
+          once(anchor, "\tif (ip810n) {\n\t\tret = ip810n_fephy_identify_trim(bus);\n"
+               '\t\tif (ret) {\n\t\t\tdev_err(dev, "IP810N FEPHY setup failed: %d\\n", ret);\n'
+               "\t\t\tgoto err_free_mdio;\n\t\t}\n\t}\n\n" + anchor)
+          src.write_text(s)
+          ETHHOOK
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          root = Path(".")
+          build = root / "kf/tools/mainline/build.sh"
+          s = build.read_text(encoding="utf-8")
+
+          replacements = [
+              (
+                  "apply_ours kf-gmac-queues.patch drivers/net/ethernet/hisilicon/hix5hd2_gmac.c 'hix5hd2_rx_lost'",
+                  "apply_ours kf-gmac-queues.patch drivers/net/ethernet/hisilicon/hix5hd2_gmac.c 'hix5hd2_rx_lost'\n"
+                  'python3 -I "$ML_TOOLS/ip810n-apply.py" "$linux"',
+              ),
+              (
+                  'cmdline="loglevel=4 root=/dev/mmcblk0p19 rootwait rw"; '
+                  'parts=$debian_parts; rw=$kf_rw',
+                  'cmdline="loglevel=4 root=/dev/mmcblk0p18 rootwait rw net.ifnames=0"; '
+                  'parts="$stock_parts,-(rootfs)"; rw=$kf_rw',
+              ),
+              (
+                  "kver=-hi3798mv320-fiberhome-hg680kf-arm64-all-2g ;;",
+                  "kver=-ip810n-arm64-2g ;;",
+              ),
+              (
+                  "[[ $parts == \"$debian_parts\" ]] && table='(kfboot)' || table='(userdata)'",
+                  "table='(rootfs)'",
+              ),
+              (
+                  "[[ -n $desktop ]] && cmdline+=\" cma=384M\"     # the native display, codecs and sound allocate from CMA",
+                  "desktop=",
+              ),
+              (
+                  "MMC_SDHCI_HI3798MV320 HIX5HD2_GMAC DRM_LIMA COMMON_CLK_HI3798MV320_RESET DRM_SIMPLEDRM FB_DEVICE",
+                  "MMC_SDHCI_HI3798MV320 HIX5HD2_GMAC COMMON_CLK_HI3798MV320_RESET",
+              ),
+              (
+                  "if [[ -n $desktop ]]; then\n    required+=\" DRM_HI3798MV320_VDP SND_HI3798MV320_AIAO SND DRM_GEM_DMA_HELPER CMA\"",
+                  "if false; then\n    true",
+              ),
+          ]
+          for old, new in replacements:
+              n = s.count(old)
+              if n != 1:
+                  raise SystemExit(f"build.sh: expected 1 occurrence, found {n}: {old[:70]}")
+              s = s.replace(old, new, 1)
+          build.write_text(s, encoding="utf-8")
+
+          # Headless NAS: drop the whole display/GPU/media/audio/IR stack.
+          # Keeping only the networking, block, serial and Docker options.
+          cfg = root / "kf/tools/mainline/board/kernel-kf-distro.config"
+          c = cfg.read_text(encoding="utf-8")
+          marker = "# --- native display with HDMI sound, codecs, infrared receiver"
+          i = c.find(marker)
+          if i < 0:
+              raise SystemExit("kernel-kf-distro.config: display marker not found")
+          c = c[:i] + """# --- IP810N headless NAS: no display/media/IR/audio stack ---
+          # CONFIG_DRM is not set
+          # CONFIG_DRM_SIMPLEDRM is not set
+          # CONFIG_DRM_LIMA is not set
+          # CONFIG_DRM_HI3798MV320_VDP is not set
+          # CONFIG_HDMI is not set
+          # CONFIG_CEC_CORE is not set
+          # CONFIG_SOUND is not set
+          # CONFIG_SND is not set
+          # CONFIG_SND_HI3798MV320_AIAO is not set
+          # CONFIG_MEDIA_SUPPORT is not set
+          # CONFIG_RC_CORE is not set
+          # CONFIG_IR_HI3798MV320 is not set
+          # CONFIG_FB is not set
+          # CONFIG_FB_DEVICE is not set
+          # CONFIG_FRAMEBUFFER_CONSOLE is not set
+          """
+          cfg.write_text(c, encoding="utf-8")
+
+          # Diagnostic mode stops an Oops on the TTL console instead of rebooting in 5s.
+          # Patch the actual KD fragment read by build.sh, so the result is unambiguous.
+          if os.environ.get("IP810N_DIAGNOSTIC_REBOOT") == "true":
+              kd_cfg = root / "kd/src/arm64-all-2g.config"
+              if not kd_cfg.is_file():
+                  raise SystemExit(f"missing KD config fragment: {kd_cfg}")
+              c = kd_cfg.read_text(encoding="utf-8")
+              c = c.replace("CONFIG_PANIC_ON_OOPS=y", "# CONFIG_PANIC_ON_OOPS is not set")
+              c = c.replace("CONFIG_PANIC_TIMEOUT=5", "CONFIG_PANIC_TIMEOUT=0")
+              if "CONFIG_PANIC_ON_OOPS=y" in c or "CONFIG_PANIC_TIMEOUT=0" not in c:
+                  raise SystemExit("failed to patch diagnostic panic settings")
+              kd_cfg.write_text(c, encoding="utf-8")
+
+          # Headless NAS: keep Docker/network/storage only; no display/media/audio/IR.
+          print("IP810N headless hooks ready; distro media stack removed")
+          PY
+
+      - name: Compile kernel and pack uImage
+        env:
+          ML_REPO: ${{ github.workspace }}/kd
+          ML_DL: ${{ github.workspace }}/dl
+          ML_FW: ${{ github.workspace }}/fw
+          ML_TOOLS: ${{ github.workspace }}/kf/tools/mainline
+          ML_OUT: ${{ github.workspace }}/out
+          ML_WORK: ${{ github.workspace }}/work
+          VARIANT: final
+          KF_DTS: ${{ env.IP_DTS }}
+          LINUX_VER: 7.3.6
+          CROSS_COMPILE: ${{ github.workspace }}/gcc-14.2.0-nolibc/aarch64-linux/bin/aarch64-linux-
+          KF_EXTRA_CMDLINE: ${{ inputs.diagnostic && 'panic=0' || '' }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kf"
+          bash tools/mainline/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Check config, create 60 MiB boot.img and checksums
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          REL="out/${IP_DTS}-final"
+          test -f "$REL/uImage"
+          for k in OF ARCH_HISI VETH BRIDGE BRIDGE_NETFILTER NF_TABLES IP_NF_IPTABLES IP_NF_IPTABLES_LEGACY \
+            OVERLAY_FS MEMCG CGROUPS NET_NS USER_NS SECCOMP_FILTER COMMON_CLK_HI3798MV320_RESET \
+            PHYLIB OF_MDIO HIX5HD2_GMAC; do
+            grep -q "^CONFIG_${k}=y" "$REL/kernel.config" || { echo "missing CONFIG_${k} in kernel.config"; exit 1; }
+          done
+          for k in MEDIA_SUPPORT MEDIA_PLATFORM_SUPPORT MEDIA_PLATFORM_DRIVERS VIDEO_DEV MEDIA_CONTROLLER \
+            V4L_MEM2MEM_DRIVERS V4L2_MEM2MEM_DEV VIDEOBUF2_DMA_CONTIG VIDEO_HI3798MV320_VDEC \
+            VIDEO_HI3798MV320_JPGD VIDEO_HI3798MV320_VENC RC_CORE RC_MAP RC_DEVICES IR_NEC_DECODER \
+            IR_HI3798MV320 LIRC SOUND SND SND_HI3798MV320_AIAO DRM DRM_LIMA DRM_HI3798MV320_VDP \
+            HDMI CEC_CORE CEC_NOTIFIER DMA_CMA DRM_SIMPLEDRM FB_DEVICE FB; do
+            if grep -q "^CONFIG_${k}=y" "$REL/kernel.config"; then
+              echo "unexpected media/display CONFIG_${k}=y in kernel.config"; exit 1
+            fi
+          done
+          grep -q 'root=/dev/mmcblk0p18' "$REL/kernel.config"
+          grep -q 'sdhci_hi3798mv320.kf_emmc_rw=1' "$REL/kernel.config"
+          if [[ "$IP810N_DIAGNOSTIC_REBOOT" == true ]]; then
+            grep -q '^# CONFIG_PANIC_ON_OOPS is not set' "$REL/kernel.config"
+            grep -q '^CONFIG_PANIC_TIMEOUT=0' "$REL/kernel.config"
+            grep -q ' panic=0 ' "$REL/kernel.config"
+          fi
+           DTB="$REL/${IP_DTS}.dtb"
+           test -f "$DTB"
+           fdtget -t s "$DTB" /soc/ethernet@f9840000 compatible | grep -qw 'hisense,ip810n-gmac'
+           phy_reg=$(fdtget -t x "$DTB" /soc/ethernet@f9840000/ethernet-phy@3 reg | tr -d '[:space:]')
+           printf '%s\n' "$phy_reg" | grep -Eq '^(0[xX])?0*3$'
+           test "$(fdtget -t s "$DTB" /soc/gpu@f9200000 status)" = disabled
+           test "$(fdtget -t s "$DTB" /soc/display-controller@f8cc0000 status)" = disabled
+           test "$(fdtget -t s "$DTB" /soc/jpeg-decoder@f8c40000 status)" = disabled
+           test "$(fdtget -t s "$DTB" /soc/video-encoder@f8c80000 status)" = disabled
+           test "$(fdtget -t s "$DTB" /soc/ir@f8001000 status)" = disabled
+           ! fdtget -l "$DTB" /soc | grep -qx 'video-decoder@f8c30000'
+           ! fdtget -l "$DTB" /soc | grep -qx 'audio-controller@f8cd0000'
+           ! fdtget -l "$DTB" /chosen | grep -qx 'framebuffer@7f6c1000'
+           ! fdtget -l "$DTB" /reserved-memory | grep -qx 'framebuffer@7f6c1000'
+           fdtget -l "$DTB" /reserved-memory | grep -qx 'vdp@7f000000'
+           vdp_reg=$(fdtget -t x "$DTB" /reserved-memory/vdp@7f000000 reg | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//')
+           test "$vdp_reg" = '0 7f000000 0 1000000'
+           fdtget -p "$DTB" /soc/ethernet@f9840000 | grep -qx 'internal-phy'
+           chiptrim=$(fdtget -t x "$DTB" /soc/ethernet@f9840000 hisilicon,chiptrim0 | tr -d '[:space:]')
+           printf '%s\n' "$chiptrim" | grep -Eiq '^(0x)?21fb9420$'
+          python3 - "$REL" <<'PY'
+          import sys
+          from pathlib import Path
+          rel = Path(sys.argv[1])
+          for src, dst in (("uImage", "boot.img"), ("uImage-full", "boot-full.img")):
+              u = (rel / src).read_bytes()
+              if src == "uImage" and len(u) > 0xF00000:
+                  raise SystemExit(f"uImage {len(u)} bytes exceeds the 15 MiB U-Boot read window")
+              if len(u) > 0x3C00000:
+                  raise SystemExit(f"{src} {len(u)} bytes exceeds the 60 MiB boot partition")
+              boot = u + b"\x00" * (0x3C00000 - len(u))
+              (rel / dst).write_bytes(boot)
+              print(f"{src}={len(u)} bytes; {dst}={len(boot)} bytes (60 MiB, zero-padded)")
+          PY
+          sha256sum "$REL/uImage" "$REL/uImage-full" "$REL/boot.img" "$REL/boot-full.img" "$REL"/*.dtb > "$REL/IP810N-SHA256SUMS"
+          ls -lh "$REL/uImage" "$REL/uImage-full" "$REL/boot.img" "$REL/boot-full.img" "$REL"/*.dtb
+
+      - name: Upload boot.img artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ip810n-boot-img
+          path: |
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/boot.img
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/boot-full.img
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/uImage
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/uImage-full
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/Image
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/*.dtb
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/kernel.config
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/IP810N-SHA256SUMS
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/kernel-build.log
+            ${{ github.workspace }}/build.log
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ip810n-build-log
+          path: |
+            ${{ github.workspace }}/build.log
+            ${{ github.workspace }}/out/${{ env.IP_DTS }}-final/kernel-build.log
+          if-no-files-found: ignore
