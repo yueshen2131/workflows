@@ -310,9 +310,9 @@ jobs:
                   lo = bus->read(bus, 3, MII_PHYSID2);
                   if (lo < 0)
                       return lo;
-                  if (hi == 0 || hi == 0xffff || lo == 0 || lo == 0xffff)
-                      return -ENODEV;
                   *id = ((u32)hi << 16) | (u16)lo;
+                  if (*id == 0 || *id == 0xffffffff)
+                      return -ENODEV;
                   if (*id == previous)
                       return 0;
                   previous = *id;
@@ -512,10 +512,11 @@ jobs:
            test "$(fdtget -t s "$DTB" /soc/video-encoder@f8c80000 status)" = okay
            test "$(fdtget -t s "$DTB" /soc/display-controller@f8cc0000 status)" = disabled
            test "$(fdtget -t s "$DTB" /soc/audio-controller@f8cd0000 status)" = disabled
-            ! fdtget -l "$DTB" /chosen | grep -qx 'framebuffer@7f6c1000'
-            fdtget -l "$DTB" /reserved-memory | grep -qx 'framebuffer@7f6c1000'
-            fdtget -p "$DTB" /soc/ethernet@f9840000 | grep -qx 'internal-phy'
-            test "$(fdtget -t x "$DTB" /soc/ethernet@f9840000 hisilicon,chiptrim0)" = 21fb9420
+           ! fdtget -l "$DTB" /chosen | grep -qx 'framebuffer@7f6c1000'
+           fdtget -l "$DTB" /reserved-memory | grep -qx 'framebuffer@7f6c1000'
+           fdtget -p "$DTB" /soc/ethernet@f9840000 | grep -qx 'internal-phy'
+           chiptrim=$(fdtget -t x "$DTB" /soc/ethernet@f9840000 hisilicon,chiptrim0 | tr -d '[:space:]')
+           printf '%s\n' "$chiptrim" | grep -Eiq '^(0x)?21fb9420$'
           python3 - "$REL" <<'PY'
           import sys
           from pathlib import Path
