@@ -100,39 +100,16 @@ jobs:
               };
           };
 
-          /* IP810N DVDD reads slightly below the KD OPP window; widen it as on KF. */
-          &gpu_opp {
-              opp-200000000 {
-                  opp-microvolt = <897000 810000 1200000>;
-              };
-              opp-300000000 {
-                  opp-microvolt = <897000 810000 1200000>;
-              };
+          /* Headless NAS: remove the firmware framebuffer and all media/graphics nodes. */
+          &{/chosen} {
+              /delete-node/ framebuffer@7f6c1000;
           };
-          DTS
-
-          # Rebase ONLY the distro media overlay on our working KD-based IP810N DTS.
-          # Do not pull in the KF board's GPIO, LED, USB or voltage overrides.
-          python3 - <<'DTGEN'
-          import os
-          from pathlib import Path
-          board = Path("kf/tools/mainline/board")
-          ip = os.environ["IP_DTS"]
-          kf = "hi3798mv320-fiberhome-hg680kf-arm64-all-2g-hdmi-bt-dvfs"
-          text = (board / (kf + "-distro.dts")).read_text()
-          old = f'#include "{kf}.dts"'
-          if text.count(old) != 1:
-              raise SystemExit("unexpected distro DTS; refusing to import another board")
-          text = text.replace(old, f'#include "{ip}.dts"')
-          # The overlay already removes /chosen/simple-framebuffer and keeps reserved memory.
-          # These are the integrated HDMI scanout/CEC/TX and HDMI-only audio endpoint.
-          # Keep the media drivers, ALSA, IR and Mali; the codec engines do not use scanout.
-          text += '''
+          &gpu { status = "disabled"; };
           &vdp { status = "disabled"; };
-          &{/soc/audio-controller@f8cd0000} { status = "disabled"; };
-          '''
-          (board / (ip + "-distro.dts")).write_text(text)
-          DTGEN
+          &jpgd { status = "disabled"; };
+          &venc { status = "disabled"; };
+          &{/soc/ir@f8001000} { status = "disabled"; };
+          DTS
 
           cat > kd/scripts/pack_arm64.py <<'PACKER'
           """Package an ARM64 Linux Image + DTB into a legacy uImage for IP810N.
@@ -481,6 +458,18 @@ jobs:
                   "[[ $parts == \"$debian_parts\" ]] && table='(kfboot)' || table='(userdata)'",
                   "table='(rootfs)'",
               ),
+              (
+                  "[[ -n $desktop ]] && cmdline+=\" cma=384M\"     # the native display, codecs and sound allocate from CMA",
+                  "desktop=",
+              ),
+              (
+                  "MMC_SDHCI_HI3798MV320 HIX5HD2_GMAC DRM_LIMA COMMON_CLK_HI3798MV320_RESET DRM_SIMPLEDRM FB_DEVICE",
+                  "MMC_SDHCI_HI3798MV320 HIX5HD2_GMAC COMMON_CLK_HI3798MV320_RESET",
+              ),
+              (
+                  "if [[ -n $desktop ]]; then\n    required+=\" DRM_HI3798MV320_VDP SND_HI3798MV320_AIAO SND DRM_GEM_DMA_HELPER CMA\"",
+                  "if false; then\n    true",
+              ),
           ]
           for old, new in replacements:
               n = s.count(old)
@@ -488,6 +477,33 @@ jobs:
                   raise SystemExit(f"build.sh: expected 1 occurrence, found {n}: {old[:70]}")
               s = s.replace(old, new, 1)
           build.write_text(s, encoding="utf-8")
+
+          # Headless NAS: drop the whole display/GPU/media/audio/IR stack.
+          # Keeping only the networking, block, serial and Docker options.
+          cfg = root / "kf/tools/mainline/board/kernel-kf-distro.config"
+          c = cfg.read_text(encoding="utf-8")
+          marker = "# --- native display with HDMI sound, codecs, infrared receiver"
+          i = c.find(marker)
+          if i < 0:
+              raise SystemExit("kernel-kf-distro.config: display marker not found")
+          c = c[:i] + """# --- IP810N headless NAS: no display/media/IR/audio stack ---
+          # CONFIG_DRM is not set
+          # CONFIG_DRM_SIMPLEDRM is not set
+          # CONFIG_DRM_LIMA is not set
+          # CONFIG_DRM_HI3798MV320_VDP is not set
+          # CONFIG_HDMI is not set
+          # CONFIG_CEC_CORE is not set
+          # CONFIG_SOUND is not set
+          # CONFIG_SND is not set
+          # CONFIG_SND_HI3798MV320_AIAO is not set
+          # CONFIG_MEDIA_SUPPORT is not set
+          # CONFIG_RC_CORE is not set
+          # CONFIG_IR_HI3798MV320 is not set
+          # CONFIG_FB is not set
+          # CONFIG_FB_DEVICE is not set
+          # CONFIG_FRAMEBUFFER_CONSOLE is not set
+          """
+          cfg.write_text(c, encoding="utf-8")
 
           # Diagnostic mode stops an Oops on the TTL console instead of rebooting in 5s.
           # Patch the actual KD fragment read by build.sh, so the result is unambiguous.
@@ -502,9 +518,8 @@ jobs:
                   raise SystemExit("failed to patch diagnostic panic settings")
               kd_cfg.write_text(c, encoding="utf-8")
 
-          # Use the whole pinned distro config, including V4L2 codecs, ALSA and IR.
-          # Disable the physical HDMI endpoints in the board DT, not global subsystems.
-          print("IP810N hooks ready; distro config unchanged")
+          # Headless NAS: keep Docker/network/storage only; no display/media/audio/IR.
+          print("IP810N headless hooks ready; distro media stack removed")
           PY
 
       - name: Compile kernel and pack uImage
@@ -531,37 +546,39 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           REL="out/${IP_DTS}-final"
           test -f "$REL/uImage"
-           for k in OF ARCH_HISI VETH BRIDGE BRIDGE_NETFILTER NF_TABLES IP_NF_IPTABLES IP_NF_IPTABLES_LEGACY OVERLAY_FS MEMCG CGROUPS NET_NS USER_NS SECCOMP_FILTER \
-             MEDIA_SUPPORT MEDIA_PLATFORM_SUPPORT MEDIA_PLATFORM_DRIVERS VIDEO_DEV MEDIA_CONTROLLER V4L_MEM2MEM_DRIVERS \
-             V4L2_MEM2MEM_DEV VIDEOBUF2_DMA_CONTIG VIDEO_HI3798MV320_VDEC VIDEO_HI3798MV320_JPGD VIDEO_HI3798MV320_VENC \
-             RC_CORE RC_MAP RC_DEVICES IR_NEC_DECODER IR_HI3798MV320 LIRC SOUND SND SND_TIMER SND_PCM \
-             SND_PCM_TIMER SND_PROC_FS SND_HI3798MV320_AIAO DRM DRM_KMS_HELPER DRM_GEM_DMA_HELPER \
-             DRM_SIMPLEDRM FB_DEVICE DRM_LIMA DRM_HI3798MV320_VDP HDMI CEC_CORE CEC_NOTIFIER CMA DMA_CMA \
-             COMMON_CLK_HI3798MV320_RESET \
-             PHYLIB OF_MDIO HIX5HD2_GMAC; do
-             grep -q "^CONFIG_${k}=y" "$REL/kernel.config" || { echo "missing CONFIG_${k} in kernel.config"; exit 1; }
-           done
-           grep -q 'root=/dev/mmcblk0p18' "$REL/kernel.config"
-           grep -q 'sdhci_hi3798mv320.kf_emmc_rw=1' "$REL/kernel.config"
-           grep -q ' cma=384M' "$REL/kernel.config"
-           if [[ "$IP810N_DIAGNOSTIC_REBOOT" == true ]]; then
-             grep -q '^# CONFIG_PANIC_ON_OOPS is not set' "$REL/kernel.config"
-             grep -q '^CONFIG_PANIC_TIMEOUT=0' "$REL/kernel.config"
-             grep -q ' panic=0 ' "$REL/kernel.config"
-           fi
+          for k in OF ARCH_HISI VETH BRIDGE BRIDGE_NETFILTER NF_TABLES IP_NF_IPTABLES IP_NF_IPTABLES_LEGACY \
+            OVERLAY_FS MEMCG CGROUPS NET_NS USER_NS SECCOMP_FILTER COMMON_CLK_HI3798MV320_RESET \
+            PHYLIB OF_MDIO HIX5HD2_GMAC; do
+            grep -q "^CONFIG_${k}=y" "$REL/kernel.config" || { echo "missing CONFIG_${k} in kernel.config"; exit 1; }
+          done
+          for k in MEDIA_SUPPORT MEDIA_PLATFORM_SUPPORT MEDIA_PLATFORM_DRIVERS VIDEO_DEV MEDIA_CONTROLLER \
+            V4L_MEM2MEM_DRIVERS V4L2_MEM2MEM_DEV VIDEOBUF2_DMA_CONTIG VIDEO_HI3798MV320_VDEC \
+            VIDEO_HI3798MV320_JPGD VIDEO_HI3798MV320_VENC RC_CORE RC_MAP RC_DEVICES IR_NEC_DECODER \
+            IR_HI3798MV320 LIRC SOUND SND SND_HI3798MV320_AIAO DRM DRM_LIMA DRM_HI3798MV320_VDP \
+            HDMI CEC_CORE CEC_NOTIFIER DMA_CMA DRM_SIMPLEDRM FB_DEVICE FB; do
+            if grep -q "^CONFIG_${k}=y" "$REL/kernel.config"; then
+              echo "unexpected media/display CONFIG_${k}=y in kernel.config"; exit 1
+            fi
+          done
+          grep -q 'root=/dev/mmcblk0p18' "$REL/kernel.config"
+          grep -q 'sdhci_hi3798mv320.kf_emmc_rw=1' "$REL/kernel.config"
+          if [[ "$IP810N_DIAGNOSTIC_REBOOT" == true ]]; then
+            grep -q '^# CONFIG_PANIC_ON_OOPS is not set' "$REL/kernel.config"
+            grep -q '^CONFIG_PANIC_TIMEOUT=0' "$REL/kernel.config"
+            grep -q ' panic=0 ' "$REL/kernel.config"
+          fi
            DTB="$REL/${IP_DTS}.dtb"
            test -f "$DTB"
            fdtget -t s "$DTB" /soc/ethernet@f9840000 compatible | grep -qw 'hisense,ip810n-gmac'
            phy_reg=$(fdtget -t x "$DTB" /soc/ethernet@f9840000/ethernet-phy@3 reg | tr -d '[:space:]')
            printf '%s\n' "$phy_reg" | grep -Eq '^(0[xX])?0*3$'
-           test "$(fdtget -t s -d okay "$DTB" /soc/video-decoder@f8c30000 status)" = okay
-           test "$(fdtget -t s "$DTB" /soc/video-decoder@f8c30000 compatible)" = hisilicon,hi3798mv320-vdec
-           test "$(fdtget -t s "$DTB" /soc/jpeg-decoder@f8c40000 compatible)" = hisilicon,hi3798mv320-jpgd
-           test "$(fdtget -t s "$DTB" /soc/jpeg-decoder@f8c40000 status)" = okay
-           test "$(fdtget -t s "$DTB" /soc/video-encoder@f8c80000 compatible)" = hisilicon,hi3798mv320-venc
-           test "$(fdtget -t s "$DTB" /soc/video-encoder@f8c80000 status)" = okay
+           test "$(fdtget -t s "$DTB" /soc/gpu@f9200000 status)" = disabled
            test "$(fdtget -t s "$DTB" /soc/display-controller@f8cc0000 status)" = disabled
-           test "$(fdtget -t s "$DTB" /soc/audio-controller@f8cd0000 status)" = disabled
+           test "$(fdtget -t s "$DTB" /soc/jpeg-decoder@f8c40000 status)" = disabled
+           test "$(fdtget -t s "$DTB" /soc/video-encoder@f8c80000 status)" = disabled
+           test "$(fdtget -t s "$DTB" /soc/ir@f8001000 status)" = disabled
+           ! fdtget -l "$DTB" /soc | grep -qx 'video-decoder@f8c30000'
+           ! fdtget -l "$DTB" /soc | grep -qx 'audio-controller@f8cd0000'
            ! fdtget -l "$DTB" /chosen | grep -qx 'framebuffer@7f6c1000'
            ! fdtget -l "$DTB" /reserved-memory | grep -qx 'framebuffer@7f6c1000'
            fdtget -l "$DTB" /reserved-memory | grep -qx 'vdp@7f000000'
